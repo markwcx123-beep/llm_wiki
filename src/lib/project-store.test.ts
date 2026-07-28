@@ -18,6 +18,7 @@ describe("project-store MinerU config normalization", () => {
       localServerUrl: "http://localhost:30000",
       token: "token-123",
       modelVersion: "pipeline",
+      apiBase: "https://mineru.example.com/api/v4",
     })).toEqual({
       enabled: true,
       backend: "local",
@@ -33,6 +34,7 @@ describe("project-store MinerU config normalization", () => {
       localServerUrl: "http://localhost:30000",
       token: "token-123",
       modelVersion: "pipeline",
+      apiBase: "https://mineru.example.com/api/v4",
     })
   })
 
@@ -56,6 +58,7 @@ describe("project-store MinerU config normalization", () => {
       localServerUrl: "",
       token: "",
       modelVersion: "vlm",
+      apiBase: "https://mineru.net/api/v4",
     })
   })
 })

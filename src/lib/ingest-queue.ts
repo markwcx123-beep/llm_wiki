@@ -1,11 +1,15 @@
 import { readFile, writeFile } from "@/commands/fs"
 import { autoIngest } from "./ingest"
-import { normalizePath, isAbsolutePath } from "@/lib/path-utils"
+import { useWikiStore } from "@/stores/wiki-store"
+import { useActivityStore } from "@/stores/activity-store"
+import { getFileName, normalizePath, isAbsolutePath } from "@/lib/path-utils"
 import { getProjectPathById } from "@/lib/project-identity"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { getTaskLlmConfig } from "@/lib/llm-task-routing"
 import { IngestCommitCoordinator } from "@/lib/ingest-commit-coordinator"
 import { clampUserConcurrency } from "@/lib/concurrency-limits"
+import { checkIngestCache } from "@/lib/ingest-cache"
+import { sourceIdentityForPath } from "@/lib/source-identity"
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -114,6 +118,130 @@ export function setIngestWorkerLimit(limit: number): void {
 
 export function getIngestWorkerLimit(): number {
   return workerLimit
+}
+
+/**
+ * Effective concurrency limit for the current moment.
+ *
+ * When the time-based schedule is enabled it overrides the flat worker
+ * limit for the hour we are in; cross-midnight ranges (e.g. 22:00–06:00)
+ * are matched correctly. Falls back to `workerLimit` when the schedule is
+ * disabled, empty, or has no slot covering the current hour.
+ */
+export function getMaxConcurrent(): number {
+  const state = useWikiStore.getState()
+  const schedule = state.ingestConcurrencySchedule
+
+  if (!state.ingestConcurrencyScheduleEnabled || schedule.length === 0) {
+    return Math.max(1, workerLimit)
+  }
+
+  const now = new Date().getHours()
+  for (const slot of schedule) {
+    const matches = slot.startHour <= slot.endHour
+      ? now >= slot.startHour && now < slot.endHour
+      : now >= slot.startHour || now < slot.endHour
+    if (matches) return Math.max(1, slot.concurrency)
+  }
+  return Math.max(1, workerLimit)
+}
+
+// ── Speculative scan ──────────────────────────────────────────────────────
+
+const SPECULATIVE_SCAN_DELAY_MS = 10_000
+let speculativeScanTimer: ReturnType<typeof setTimeout> | null = null
+let speculativeScanRunning = false
+
+function isSpeculativeScanEnabled(): boolean {
+  return useWikiStore.getState().speculativeScanEnabled === true
+}
+
+function clearSpeculativeScan(): void {
+  if (speculativeScanTimer) {
+    clearTimeout(speculativeScanTimer)
+    speculativeScanTimer = null
+  }
+  speculativeScanRunning = false
+}
+
+function scheduleSpeculativeScan(projectId: string): void {
+  if (!isSpeculativeScanEnabled()) return
+  if (speculativeScanTimer || speculativeScanRunning) return
+  speculativeScanTimer = setTimeout(() => {
+    speculativeScanTimer = null
+    runSpeculativeScan(projectId).catch((err) =>
+      console.warn("[Ingest Queue] Speculative scan failed:", err),
+    )
+  }, SPECULATIVE_SCAN_DELAY_MS)
+}
+
+/**
+ * Drop pending tasks whose source is unchanged since the last successful
+ * ingest. The queue is capped by the worker limit, so this trims work that
+ * would otherwise burn a worker slot only to be short-circuited by the
+ * ingest cache at the end of the pipeline.
+ */
+async function runSpeculativeScan(projectId: string): Promise<void> {
+  if (currentProjectId !== projectId || paused || speculativeScanRunning) return
+
+  speculativeScanRunning = true
+  const projectPath = currentProjectPath
+  let removed = 0
+
+  try {
+    const pendingTasks = queue.filter(
+      (task) =>
+        task.projectId === projectId &&
+        task.status === "pending" &&
+        !activeRuns.has(task.id),
+    )
+    if (pendingTasks.length === 0) return
+
+    for (const task of pendingTasks) {
+      if (currentProjectId !== projectId || paused) break
+
+      const fullPath = isAbsolutePath(task.sourcePath)
+        ? normalizePath(task.sourcePath)
+        : `${projectPath}/${task.sourcePath}`
+
+      let content: string
+      try {
+        content = await readFile(fullPath)
+      } catch {
+        continue
+      }
+
+      const sourceIdentity = sourceIdentityForPath(projectPath, fullPath)
+      const cachedFiles = await checkIngestCache(projectPath, sourceIdentity, content)
+      if (cachedFiles === null) continue
+      if (currentProjectId !== projectId || paused) break
+
+      const index = queue.findIndex((candidate) => candidate.id === task.id && candidate.status === "pending")
+      if (index === -1) continue
+      queue.splice(index, 1)
+      removed++
+      processedSinceDrain = true
+      useActivityStore.getState().addItem({
+        type: "ingest",
+        title: getFileName(fullPath) || task.sourcePath,
+        status: "done",
+        detail: "Already ingested (unchanged)",
+        filesWritten: cachedFiles,
+      })
+    }
+
+    if (removed > 0 && currentProjectId === projectId) {
+      console.log(`[Ingest Queue] Speculative scan: removed ${removed} already-ingested file(s) from queue`)
+      await saveQueue(projectPath)
+    }
+  } catch (err) {
+    console.warn("[Ingest Queue] Speculative scan error:", err)
+  } finally {
+    speculativeScanRunning = false
+  }
+
+  if (currentProjectId !== projectId || paused) return
+  if (!scheduling) void processNext(projectId)
 }
 
 // ── Persistence ───────────────────────────────────────────────────────────
@@ -767,6 +895,7 @@ export async function cancelAllTasks(): Promise<number> {
  */
 export function pauseProcessing(): void {
   clearUsageLimitAutoResume()
+  clearSpeculativeScan()
   paused = true
   const processingTasks = queue.filter(
     (task) => task.projectId === currentProjectId && task.status === "processing",
@@ -849,6 +978,7 @@ export function getQueueSummary(): {
 export function clearQueueState(): void {
   queueEpoch += 1
   clearUsageLimitAutoResume()
+  clearSpeculativeScan()
   for (const run of activeRuns.values()) {
     run.controller.abort()
     run.releaseCommitTurn()
@@ -886,6 +1016,7 @@ export function clearQueueState(): void {
  */
 export async function pauseQueue(): Promise<void> {
   clearUsageLimitAutoResume()
+  clearSpeculativeScan()
   if (!currentProjectId || !currentProjectPath) {
     // Nothing to pause (no active project)
     return
@@ -964,6 +1095,7 @@ export async function restoreQueue(
   cancelledInFlightTaskIds.clear()
   activeRuns.clear()
   scheduling = false
+  clearSpeculativeScan()
   clearUsageLimitAutoResume()
   // Every project loads un-paused. Pause is a current-session control;
   // it does not carry across project switches or app restarts.
@@ -1246,7 +1378,7 @@ async function processNext(projectId: string): Promise<void> {
   const epoch = queueEpoch
   scheduling = true
   try {
-    while (activeRuns.size < workerLimit && currentProjectId === projectId && !paused && !blockedOnLlmConfig) {
+    while (activeRuns.size < getMaxConcurrent() && currentProjectId === projectId && !paused && !blockedOnLlmConfig) {
       const next = queue.find((task) =>
         task.projectId === projectId &&
         task.status === "pending" &&
@@ -1278,9 +1410,13 @@ async function processNext(projectId: string): Promise<void> {
       task.projectId === projectId && task.status === "pending"
     )
     const needsDrain = processedSinceDrain && activeRuns.size === 0 && !hasAnyPending
-    const hasWorkerCapacity = activeRuns.size < workerLimit
+    const hasWorkerCapacity = activeRuns.size < getMaxConcurrent()
     if (currentProjectId === projectId && !paused && !blockedOnLlmConfig && ((hasWorkerCapacity && hasRunnable) || needsDrain)) {
       queueMicrotask(() => void processNext(projectId))
+    } else if (currentProjectId === projectId && !paused && !hasWorkerCapacity && hasRunnable) {
+      // Workers are saturated: trim already-ingested files instead of
+      // waiting for a slot that would only be short-circuited by the cache.
+      scheduleSpeculativeScan(projectId)
     }
   }
 }

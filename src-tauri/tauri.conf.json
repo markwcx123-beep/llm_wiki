@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "LLM Wiki",
+  "productName": "LLM_Wiki",
   "version": "0.6.13",
   "identifier": "com.llmwiki.app",
   "build": {
@@ -18,7 +18,8 @@
         "resizable": true,
         "fullscreen": false,
         "hiddenTitle": true,
-        "titleBarStyle": "Transparent"
+        "titleBarStyle": "Transparent",
+        "visible": false
       }
     ],
     "security": {
