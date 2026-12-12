@@ -204,3 +204,21 @@
 5. **新增文件**（不冲突但需确认携带）：`build.ps1`、`run.ps1`、`scripts/*.mjs`、
    `postcss.config.mjs`、`src-tauri/.cargo/config.toml`。
 6. **版本号文件**：每次同步后同步更新 `package.json` / `tauri.conf.json` / `Cargo.toml` / `Cargo.lock`。
+
+---
+
+## 八、10.6.13：本地 API 契约扩展（性能/兼容）
+
+fork 版本号采用「上游主版本 + 10」策略（上游 `0.6.13` → 本 fork `10.6.13`），
+保证在任意版本比较中高于同代上游，避免降级误判。
+
+本轮**只增不改**，所有新增均为可选参数或新端点，老客户端行为完全不变：
+
+| 项 | 说明 | 兼容性 |
+|---|---|---|
+| `GET /api/v1/projects/:id/stats` | 一次返回 6 个计数（wiki_pages / source_files / source_documents / source_web / graph_nodes / graph_edges），30s TTL 缓存，`refresh=1` 强制刷新。计数含 index.md/overview.md，raw/sources 递归统计 | 新增端点；老客户端不调用即无影响 |
+| `GET /files?partial=1` | 返回部分树 + `total` + `truncated` + `deadlineExceeded`，不再因超 maxFiles 直接 413 | 默认行为不变，仅显式传参时生效 |
+| `GET /files?deadlineMs=N` | 遍历到截止时间即停止（配合 partial 返回部分结果） | 新参数，默认不启用 |
+| `GET /graph?deadlineMs=N` | 图构建超时返回 504 而不是无限占用 | 新参数，默认不启用 |
+| `GET /health` → `apiVersion` / `capabilities` | 客户端据此做能力探测与降级 | 纯新增字段，老客户端忽略 |
+| `GRAPH_CACHE_TTL` 5s → 30s | 减少每轮轮询的 stat 开销；仍按文件指纹判定是否重建 | 引擎内部，对客户端透明 |

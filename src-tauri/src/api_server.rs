@@ -43,8 +43,27 @@ const MAX_IN_FLIGHT_CHAT_STREAMS: usize = 8;
 const MAX_IN_FLIGHT_PAGE_EMBEDS: usize = 4;
 const SSE_QUEUE_CAPACITY: usize = 64;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const GRAPH_CACHE_TTL: Duration = Duration::from_secs(5);
+const GRAPH_CACHE_TTL: Duration = Duration::from_secs(30);
 const GRAPH_CACHE_MAX_PROJECTS: usize = 8;
+const STATS_CACHE_TTL: Duration = Duration::from_secs(30);
+const STATS_CACHE_MAX_PROJECTS: usize = 32;
+
+/// Contract version consumed by local API clients (adapter layer).
+const API_VERSION: u32 = 1;
+/// Optional endpoints/params this build understands. Clients must probe these
+/// and fall back when a capability is absent, so older engines keep working.
+const CAPABILITIES: &[&str] = &[
+    "stats",
+    "files.partial",
+    "files.deadline",
+    "graph.paging",
+    "graph.deadline",
+    "window.show",
+    "window.hide",
+    "projects.activate",
+    "ingest.cancelAll",
+    "config.reload",
+];
 
 /// API status: 0=starting, 1=running, 2=port_conflict, 3=error
 static API_STATUS: AtomicU8 = AtomicU8::new(0);
@@ -54,6 +73,7 @@ static IN_FLIGHT_PAGE_EMBEDS: AtomicUsize = AtomicUsize::new(0);
 static APP_STATE_CACHE: OnceLock<Mutex<Option<CachedAppState>>> = OnceLock::new();
 static RATE_LIMIT: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
 static GRAPH_CACHE: OnceLock<Mutex<HashMap<String, Arc<CachedGraph>>>> = OnceLock::new();
+static STATS_CACHE: OnceLock<Mutex<HashMap<String, Arc<CachedStats>>>> = OnceLock::new();
 
 #[derive(Clone)]
 struct CachedAppState {
@@ -67,6 +87,19 @@ struct CachedGraph {
     fingerprint: u64,
     nodes: Vec<ApiGraphNode>,
     edges: Vec<ApiGraphEdge>,
+}
+
+/// Counts-only snapshot of a project. Cheap for callers (dashboards) that
+/// only need numbers instead of the full file tree or graph payload.
+#[derive(Clone)]
+struct CachedStats {
+    loaded_at: Instant,
+    wiki_pages: usize,
+    source_files: usize,
+    source_documents: usize,
+    source_web: usize,
+    graph_nodes: usize,
+    graph_edges: usize,
 }
 
 pub fn get_api_status() -> &'static str {
@@ -315,6 +348,8 @@ fn handle_request(
             "ok": true,
             "status": get_api_status(),
             "version": env!("CARGO_PKG_VERSION"),
+            "apiVersion": API_VERSION,
+            "capabilities": CAPABILITIES,
             "authRequired": api_auth_required(app),
             "authConfigured": api_token(app).is_some(),
             "tokenSource": api_token_source(app),
@@ -387,6 +422,9 @@ fn handle_request(
         }
         (&Method::Post, ["projects", project_id, "search"]) => handle_search(app, project_id, body),
         (&Method::Get, ["projects", project_id, "graph"]) => handle_graph(app, project_id, query),
+        (&Method::Get, ["projects", project_id, "stats"]) => {
+            handle_project_stats(app, project_id, query)
+        }
         (&Method::Post, ["projects", project_id, "sources", "rescan"]) => {
             handle_rescan(app, project_id)
         }
@@ -928,12 +966,67 @@ fn handle_files(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_MAX_FILES)
         .clamp(1, HARD_MAX_FILES);
+    // Opt-in partial mode: return as much of the tree as fits, plus the real
+    // total and a truncation flag, instead of failing with 413. The default
+    // stays exactly as before so existing clients are unaffected.
+    let partial = params
+        .get("partial")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let deadline = params
+        .get("deadlineMs")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|ms| Instant::now() + Duration::from_millis(ms.min(60_000)));
     let rel = match root {
         "wiki" => "wiki",
         "sources" | "raw" | "raw/sources" => "raw/sources",
         "all" | "" => "",
         _ => return err(400, "root must be wiki, sources, or all"),
     };
+    if partial {
+        let mut out = Vec::new();
+        let mut produced = 0usize;
+        let mut total = 0usize;
+        let mut deadline_hit = false;
+        let targets: Vec<PathBuf> = if rel.is_empty() {
+            ["purpose.md", "schema.md", "wiki", "raw/sources"]
+                .iter()
+                .filter_map(|name| safe_join(&project.path, name).ok())
+                .filter(|path| path.exists())
+                .collect()
+        } else {
+            vec![match safe_join(&project.path, rel) {
+                Ok(path) => path,
+                Err(e) => return err(400, e),
+            }]
+        };
+        for target in targets {
+            match collect_tree_partial(
+                &project.path,
+                &target,
+                recursive,
+                max_files,
+                &mut produced,
+                &mut total,
+                deadline,
+                &mut out,
+            ) {
+                Ok(hit) => deadline_hit |= hit,
+                Err(e) => return err(500, e),
+            }
+        }
+        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        return ok(json!({
+            "ok": true,
+            "projectId": project.id,
+            "root": if rel.is_empty() { "all" } else { rel },
+            "files": out,
+            "returned": produced,
+            "total": total,
+            "truncated": produced < total || deadline_hit,
+            "deadlineExceeded": deadline_hit,
+        }));
+    }
     if rel.is_empty() {
         return match list_public_roots(&project.path, recursive, max_files) {
             Ok(files) => ok(json!({
@@ -1104,6 +1197,113 @@ fn list_public_roots(
         )?;
     }
     Ok(roots)
+}
+
+/// Builds as much of the tree as fits in `max_files`, counts the rest without
+/// materialising it, and stops early when `deadline` passes.
+///
+/// Returns `Ok(true)` when the deadline was hit, so callers can report a
+/// truncated response instead of an error.
+#[allow(clippy::too_many_arguments)]
+fn collect_tree_partial(
+    project_path: &str,
+    path: &Path,
+    recursive: bool,
+    max_files: usize,
+    produced: &mut usize,
+    total: &mut usize,
+    deadline: Option<Instant>,
+    out: &mut Vec<ApiFileNode>,
+) -> Result<bool, String> {
+    let entries = fs::read_dir(path).map_err(|e| format!("Failed to list directory: {e}"))?;
+    for entry in entries {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Ok(true);
+        }
+        let entry = entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+        let entry_path = entry.path();
+        let name = entry_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&entry_path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.file_type().is_dir();
+
+        if *produced >= max_files {
+            // Out of budget: keep counting so `total` stays truthful.
+            *total += if recursive && is_dir {
+                count_entries(&entry_path)
+            } else {
+                1
+            };
+            continue;
+        }
+
+        *total += 1;
+        *produced += 1;
+        let children = if recursive && is_dir {
+            let mut children = Vec::new();
+            let hit = collect_tree_partial(
+                project_path,
+                &entry_path,
+                true,
+                max_files,
+                produced,
+                total,
+                deadline,
+                &mut children,
+            )?;
+            if hit {
+                out.push(ApiFileNode {
+                    name,
+                    path: relative_to_project(project_path, &entry_path),
+                    is_dir,
+                    size: None,
+                    children: Some(children),
+                });
+                return Ok(true);
+            }
+            Some(children)
+        } else {
+            None
+        };
+        out.push(ApiFileNode {
+            name,
+            path: relative_to_project(project_path, &entry_path),
+            is_dir,
+            size: if is_dir { None } else { Some(meta.len()) },
+            children,
+        });
+    }
+    Ok(false)
+}
+
+/// Counts every non-hidden, non-symlink entry (directories included) below
+/// `root`, without building nodes.
+fn count_entries(root: &Path) -> usize {
+    WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || entry
+                    .file_name()
+                    .to_str()
+                    .map(|name| !name.starts_with('.'))
+                    .unwrap_or(false)
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| entry.depth() > 0 && !entry.file_type().is_symlink())
+        .count()
 }
 
 fn list_tree(
@@ -2510,6 +2710,139 @@ struct GraphPage {
     has_more: bool,
 }
 
+/// Counts-only project snapshot for dashboards.
+///
+/// Returns the six numbers the adapter needs without forcing it to pull the
+/// whole file tree and the whole graph. Cached for `STATS_CACHE_TTL`; pass
+/// `refresh=1` to recompute. Counts include every `.md` page under `wiki/`
+/// (including `index.md` / `overview.md`) and every file under `raw/sources`
+/// recursively; `source_web` counts paths containing `url_imports`.
+fn handle_project_stats(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let params = parse_query(query);
+    let refresh = params
+        .get("refresh")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let cache = STATS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !refresh {
+        let cached = cache.lock().ok().and_then(|cache| {
+            cache
+                .get(&project.path)
+                .filter(|entry| entry.loaded_at.elapsed() < STATS_CACHE_TTL)
+                .cloned()
+        });
+        if let Some(entry) = cached {
+            return stats_response(&project, &entry, true);
+        }
+    }
+
+    let wiki_root = Path::new(&project.path).join("wiki");
+    let sources_root = Path::new(&project.path).join("raw/sources");
+
+    let wiki_pages = count_files(
+        &wiki_root,
+        &|path| {
+            path.extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("md"))
+        },
+    );
+    let source_files = count_files(&sources_root, &|_| true);
+    let source_web = count_files(&sources_root, &|path| {
+        relative_to_project(&project.path, path)
+            .to_lowercase()
+            .contains("url_imports")
+    });
+    let (graph_nodes, graph_edges) = match load_graph(&project.path) {
+        Ok(graph) => (graph.nodes.len(), graph.edges.len()),
+        Err(_) => (0, 0),
+    };
+
+    let entry = Arc::new(CachedStats {
+        loaded_at: Instant::now(),
+        wiki_pages,
+        source_files,
+        source_documents: source_files.saturating_sub(source_web),
+        source_web,
+        graph_nodes,
+        graph_edges,
+    });
+
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(project.path.clone(), entry.clone());
+        if cache.len() > STATS_CACHE_MAX_PROJECTS {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, value)| value.loaded_at)
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest {
+                cache.remove(&key);
+            }
+        }
+    }
+
+    stats_response(&project, &entry, false)
+}
+
+fn stats_response(
+    project: &ProjectEntry,
+    entry: &CachedStats,
+    cached: bool,
+) -> ApiResponse {
+    let generated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0);
+    ok(json!({
+        "ok": true,
+        "projectId": project.id,
+        "cached": cached,
+        "generatedAt": generated_at,
+        "stats": {
+            "wiki_pages": entry.wiki_pages,
+            "source_files": entry.source_files,
+            "source_documents": entry.source_documents,
+            "source_web": entry.source_web,
+            "graph_nodes": entry.graph_nodes,
+            "graph_edges": entry.graph_edges,
+        },
+    }))
+}
+
+/// Recursively counts regular, non-hidden files under `root` that match
+/// `matches`. Missing roots count as zero.
+fn count_files(root: &Path, matches: &dyn Fn(&Path) -> bool) -> usize {
+    if !root.exists() {
+        return 0;
+    }
+    WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .map(|name| !name.starts_with('.'))
+                .unwrap_or(false)
+        })
+        .filter(|entry| matches(entry.path()))
+        .count()
+}
+
+fn invalidate_stats_cache(project_path: &str) {
+    if let Some(cache) = STATS_CACHE.get() {
+        if let Ok(mut cache) = cache.lock() {
+            cache.remove(project_path);
+        }
+    }
+}
+
 fn handle_graph(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
     let project = match resolve_project(app, project_id) {
         Ok(project) => project,
@@ -2537,8 +2870,12 @@ fn handle_graph(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
         },
         None => 200,
     };
+    let deadline = params
+        .get("deadlineMs")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|ms| Instant::now() + Duration::from_millis(ms.min(60_000)));
 
-    match load_graph(&project.path) {
+    match load_graph_with_deadline(&project.path, deadline) {
         Ok(graph) => {
             let page = select_graph_page(
                 &graph.nodes,
@@ -2560,7 +2897,13 @@ fn handle_graph(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
                 "hasMore": page.has_more,
             }))
         }
-        Err(e) => err(500, e),
+        Err(e) => {
+            if e.contains("deadline") {
+                err(504, "Graph build exceeded the requested deadline")
+            } else {
+                err(500, e)
+            }
+        }
     }
 }
 
@@ -2618,6 +2961,16 @@ fn select_graph_page(
 }
 
 fn load_graph(project_path: &str) -> Result<Arc<CachedGraph>, String> {
+    load_graph_with_deadline(project_path, None)
+}
+
+/// Same as `load_graph`, but aborts the scan/build once `deadline` passes.
+/// Callers that opt in get an error instead of a request that outlives the
+/// client's timeout.
+fn load_graph_with_deadline(
+    project_path: &str,
+    deadline: Option<Instant>,
+) -> Result<Arc<CachedGraph>, String> {
     let cache = GRAPH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached = cache.lock().ok().and_then(|cache| {
         cache
@@ -2629,7 +2982,7 @@ fn load_graph(project_path: &str) -> Result<Arc<CachedGraph>, String> {
         return Ok(entry);
     }
 
-    let (fingerprint, files) = graph_files(project_path)?;
+    let (fingerprint, files) = graph_files(project_path, deadline)?;
     let cached = cache.lock().ok().and_then(|cache| {
         cache
             .get(project_path)
@@ -2640,7 +2993,7 @@ fn load_graph(project_path: &str) -> Result<Arc<CachedGraph>, String> {
         return Ok(entry);
     }
 
-    let (nodes, edges) = build_graph_from_files(project_path, &files)?;
+    let (nodes, edges) = build_graph_from_files(project_path, &files, deadline)?;
     let graph = Arc::new(CachedGraph {
         loaded_at: Instant::now(),
         fingerprint,
@@ -2663,10 +3016,16 @@ fn load_graph(project_path: &str) -> Result<Arc<CachedGraph>, String> {
     Ok(graph)
 }
 
-fn graph_files(project_path: &str) -> Result<(u64, Vec<PathBuf>), String> {
+fn graph_files(
+    project_path: &str,
+    deadline: Option<Instant>,
+) -> Result<(u64, Vec<PathBuf>), String> {
     let wiki_root = Path::new(project_path).join("wiki");
     let mut files = Vec::new();
     for entry in WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok) {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err("deadline exceeded".to_string());
+        }
         if entry.file_type().is_file()
             && entry
                 .path()
@@ -2692,13 +3051,14 @@ fn graph_files(project_path: &str) -> Result<(u64, Vec<PathBuf>), String> {
 
 #[cfg(test)]
 fn build_graph(project_path: &str) -> Result<(Vec<ApiGraphNode>, Vec<ApiGraphEdge>), String> {
-    let (_, files) = graph_files(project_path)?;
-    build_graph_from_files(project_path, &files)
+    let (_, files) = graph_files(project_path, None)?;
+    build_graph_from_files(project_path, &files, None)
 }
 
 fn build_graph_from_files(
     project_path: &str,
     files: &[PathBuf],
+    deadline: Option<Instant>,
 ) -> Result<(Vec<ApiGraphNode>, Vec<ApiGraphEdge>), String> {
     let wiki_root = Path::new(project_path).join("wiki");
     let mut stem_counts = HashMap::new();
@@ -2709,6 +3069,9 @@ fn build_graph_from_files(
     }
     let mut raw: BTreeMap<String, (String, String, String, Vec<String>)> = BTreeMap::new();
     for path in files {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err("deadline exceeded".to_string());
+        }
         let content = match fs::read_to_string(path) {
             Ok(content) => content,
             Err(_) => continue,
@@ -2916,6 +3279,7 @@ fn handle_rescan(app: &AppHandle, project_id: &str) -> ApiResponse {
         Err(e) => return err(404, e),
     };
     invalidate_graph_cache(&project.path);
+    invalidate_stats_cache(&project.path);
     let source_watch_config = load_source_watch_config(app, &project.id);
     match commands::file_sync::rescan_project_files(
         app.clone(),
